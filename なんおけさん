@@ -1,0 +1,140 @@
+from flask import Flask, request, redirect, session, send_from_directory
+import os, time, hashlib, random, string
+from datetime import datetime, timedelta
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__)
+app.secret_key = 'nanokesan_secret_key'
+
+# データ構造
+threads, graveyard = [], []
+users, user_ids, messages = {}, {}, {}
+warning_counts, deletion_schedule = {}, {}
+recent_posts, flood_counts = {}, {}
+banned_ids = set()
+server_active = True
+
+UPLOAD_FOLDER = 'static/uploads'
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'mp4', 'webm'}
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def generate_id(name, tid):
+    return hashlib.md5(f"{name}{tid}{int(time.time()//600)}".encode()).hexdigest()[:8]
+
+def generate_random_id():
+    return ''.join(random.choices(string.ascii_letters + string.digits, k=8))
+
+def get_template(name, type):
+    now = datetime.now()
+    if type == 'delete':
+        deletion_schedule[name] = now + timedelta(days=7)
+        return f"【風の帳簿より通知】\nあなたのアカウントは規約違反のため、{(now + timedelta(days=7)).strftime('%Y年%m月%d日')} に削除される予定です。"
+    elif type == 'warn1':
+        warning_counts[name] = warning_counts.get(name, 0) + 1
+        return "【風の帳簿より警告】\n荒らし行為を確認しました。今後はお控えください。"
+    elif type == 'warn2':
+        warning_counts[name] = warning_counts.get(name, 0) + 1
+        return "【風の帳簿より最終警告】\n荒らし行為は2回目です。これ以上続く場合、風に流される可能性があります。"
+
+@app.before_request
+def check_deletion():
+    now = datetime.now()
+    for u, d in list(deletion_schedule.items()):
+        if now > d:
+            users.pop(u, None)
+            user_ids.pop(u, None)
+            messages.pop(u, None)
+            warning_counts.pop(u, None)
+            deletion_schedule.pop(u, None)
+
+@app.route('/')
+def index():
+    if not server_active and not session.get('admin'): return redirect('/saba_error')
+    html = "<h2>なんおけさん掲示板</h2>"
+    for t in threads:
+        html += f"<div><a href='/thread/{t['id']}'>{t['title']}</a></div>"
+    html += '''
+    <form method='post' action='/new' enctype='multipart/form-data'>
+      <input name='title' placeholder='スレタイ'><br>
+      <input name='body' placeholder='本文'><br>
+      <input name='name' placeholder='名前'><br>
+      <input type='file' name='media'><br>
+      <button>スレ立て</button>
+    </form>
+    <div style='margin-top:30px; font-size:0.9em; color:#555;'>
+    ⚠️ 誹謗中傷や犯罪予告は禁止。pastany_55は運営専用。IDで11スレ以上立てると制限されます。
+    </div>
+    '''
+    html += "<div style='position:fixed; top:10px; right:10px;'>"
+    if session.get('username'):
+        html += f"{session['username']} <a href='/change_id'>ID変更</a> <a href='/mail'>📩 メール</a>"
+    else:
+        html += "<a href='/signin'>サインイン</a> / <a href='/signup'>サインアップ</a>"
+    html += "</div>"
+    if session.get('admin'):
+        html += "<div style='position:fixed; top:10px; right:200px;'><a href='/saba_off'>鯖捨て</a> <a href='/saba_on'>鯖復旧</a> <a href='/admin/users'>管理</a></div>"
+    html += "<div style='position:fixed; top:10px; right:400px;'><a href='/ask'>🧠 なんききAI</a></div>"
+    return html
+
+@app.route('/new', methods=['POST'])
+def new_thread():
+    if not server_active and not session.get('admin'): return redirect('/saba_error')
+    title, body, name = request.form['title'], request.form['body'], request.form['name']
+    if session.get('admin'): name = 'pastany_55'
+    elif name == 'pastany_55': return "🚫 あなたはpastany_55ではありません。"
+    uid = user_ids.get(session.get('username'), generate_id(name, title))
+    if sum(1 for t in threads if t['posts'][0]['id'] == uid) >= 11:
+        return "🚫 スレ立て限界です。風に流されました。"
+    file = request.files.get('media')
+    filename = None
+    if file and allowed_file(file.filename):
+        filename = secure_filename(file.filename)
+        file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+    tid = hashlib.md5(f"{title}{time.time()}".encode()).hexdigest()[:6]
+    threads.append({'id': tid, 'title': title, 'created_at': time.time(),
+                    'posts': [{'body': body, 'name': name, 'id': uid, 'media': filename}]})
+    return redirect(f"/thread/{tid}")
+
+@app.route('/thread/<tid>', methods=['GET', 'POST'])
+def thread_view(tid):
+    if not server_active and not session.get('admin'): return redirect('/saba_error')
+    thread = next((t for t in threads if t['id'] == tid), None)
+    if not thread: return "🪦 スレが風化しています。"
+    if request.method == 'POST':
+        name, body = request.form['name'], request.form['body']
+        if session.get('admin'): name = 'pastany_55'
+        elif name == 'pastany_55': return "🚫 あなたはpastany_55ではありません。"
+        uid = user_ids.get(session.get('username'), generate_id(name, tid))
+        if uid in banned_ids: return "🚫 あなたのIDは風に流されました。"
+        now = datetime.now()
+        recent_posts.setdefault(uid, []).append(now)
+        window = [t for t in recent_posts[uid] if (now - t).total_seconds() <= 10]
+        recent_posts[uid] = window
+        if len(window) >= 10:
+            name = session.get('username')
+            count = warning_counts.get(name, 0)
+            if count == 0:
+                messages.setdefault(name, []).append(get_template(name, 'warn1'))
+                warning_counts[name] = 1
+            elif count == 1:
+                messages.setdefault(name, []).append(get_template(name, 'warn2'))
+                warning_counts[name] = 2
+            elif count == 2:
+                messages.setdefault(name, []).append("【風の帳簿より通知】あなたのIDは荒らし行為によりBANされました。")
+                banned_ids.add(uid)
+                warning_counts[name] = 3
+            return "🚫 荒らし行為が検知されました。風の帳簿に記録されました。"
+        file = request.files.get('media')
+        filename = None
+        if file and allowed_file(file.filename):
+            filename = secure_filename(file.filename)
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+        thread['posts'].append({'body': body, 'name': name, 'id': uid, 'media': filename})
+    html = f"<h2>{thread['title']}</h2>"
+    for p in thread['posts']:
+        color = "red" if p['name'] == 'pastany_55' else "black"
+        html += f"<
